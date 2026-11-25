@@ -350,7 +350,7 @@ public static class DisplaySources
         return options.DataSource.Trim().ToLowerInvariant() switch
         {
             "trakcare" => new TrakCareSource(http, options),
-            "api" => new ApiSource(http, options.ApiUrl),
+            "api" => new ApiSource(http, options),
             "sample" => new SampleSource(options),
             var other => throw new InvalidOperationException($"Unknown Display:DataSource '{other}'."),
         };
@@ -379,13 +379,17 @@ public sealed class TrakCareSource(IHttpClientFactory http, DisplayOptions optio
 }
 
 /// <summary>
-/// The API team's service. Until their contract is final it is expected to return
-/// <see cref="DisplayData"/> directly; add a mapper here like TrakCareMapper if it differs.
+/// The API team's service. It returns the same room facts as doctortvdata.csp
+/// (<see cref="TrakCareRoom"/>: hospitalName, doctor, appointments, roomDoctors), so switching
+/// from TrakCare to the API is a settings change only. The same queue rules apply to both.
 /// </summary>
-public sealed class ApiSource(IHttpClientFactory http, string baseUrl) : IDisplaySource
+public sealed class ApiSource(IHttpClientFactory http, DisplayOptions options) : IDisplaySource
 {
-    public Task<DisplayData> FetchAsync(string hosp, string room, CancellationToken ct) =>
-        DisplaySources.GetJsonAsync<DisplayData>(http, baseUrl, hosp, room, ct);
+    public async Task<DisplayData> FetchAsync(string hosp, string room, CancellationToken ct)
+    {
+        var raw = await DisplaySources.GetJsonAsync<TrakCareRoom>(http, options.ApiUrl, hosp, room, ct);
+        return TrakCareMapper.ToDisplay(raw, room, options.HospitalNow());
+    }
 }
 
 /// <summary>
