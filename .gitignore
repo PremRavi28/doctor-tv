@@ -1,0 +1,11 @@
+# Downloaded or generated — rebuilt by `npm ci` / `dotnet build` / Docker
+node_modules/
+bin/
+obj/
+server/wwwroot/
+.DS_Store
+.vscode/
+.idea/
+
+# Reference only — not part of the app
+doctortvdisplay.csp

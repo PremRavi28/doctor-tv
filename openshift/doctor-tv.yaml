@@ -1,0 +1,125 @@
+# Doctor Room TV display on OpenShift.
+# Apply with:  oc apply -f openshift/doctor-tv.yaml
+# Before applying, replace the three <...> values below.
+---
+# Settings (override appsettings.json). Change here + restart pods; no new image needed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: doctor-tv-config
+  labels:
+    app: doctor-tv
+data:
+  Display__DataSource: "TrakCare"              # TrakCare now; "Api" when the API team is ready
+  Display__TrakCareUrl: "<https://trakcare-host/path/to/doctortvdata.csp>"
+  Display__ApiUrl: ""
+  Display__PhotoBaseUrl: ""                    # empty = photos from the TrakCare server, as the old page did
+  Display__TimeoutSeconds: "5"
+  Display__RefreshSeconds: "10"
+  Display__NowCallingSeconds: "8"
+  Display__CacheSeconds: "5"
+  Display__UtcOffsetMinutes: "330"             # IST
+  Display__FrameAncestors: "'self'"            # see the embedding plan: add the TV app's address, or "" to turn off
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: doctor-tv
+  labels:
+    app: doctor-tv
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: doctor-tv
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: doctor-tv
+      annotations:
+        # Bump this (any value) to restart pods after changing the ConfigMap.
+        doctor-tv/config-version: "1"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: doctor-tv
+          image: <image-registry/project/doctor-tv:1.0.0>
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: doctor-tv-config
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: doctor-tv
+  labels:
+    app: doctor-tv
+spec:
+  selector:
+    app: doctor-tv
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# HTTPS only: plain http:// links from TVs are redirected to https://.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: doctor-tv
+  labels:
+    app: doctor-tv
+spec:
+  host: <doctor-tv.apps.your-cluster.example>
+  to:
+    kind: Service
+    name: doctor-tv
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

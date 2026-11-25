@@ -1,0 +1,10 @@
+**/node_modules
+**/bin
+**/obj
+server/wwwroot
+trakcare
+openshift
+*.csp
+.git
+.vscode
+.DS_Store

@@ -1,0 +1,218 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Export generator="IRIS" version="26">
+<CSP name="custom/TRAK/csp/reports/doctortvdata.csp" application="/trakcare/dev/"><![CDATA[<csp:method name="OnPreHTTP" arguments="" returntype="%Boolean">
+	// Doctor Room TV data feed (JSON). Called only by the Doctor TV server, which caches it
+	// for a few seconds, so 500+ TVs cost a handful of calls per room per minute.
+	// Same inputs and lookups as doctortvdisplay.csp, but no HTML and no global writes.
+	set %response.ContentType = "application/json"
+	set %response.CharSet = "UTF-8"
+	do %response.SetHeader("Cache-Control", "no-store")
+	set %DoctorTvJson = ..BuildJson(%request.Get("hosp"), %request.Get("roomno"))
+	quit 1
+</csp:method>
+
+<script language="cache" method="BuildJson" arguments="hospCodeIn:%String,room:%String" returntype="%String">
+	try {
+		// Same rule as the TV server: letters, digits, - and _ only.
+		if '$match(hospCodeIn, "[A-Za-z0-9_-]{1,20}") || '$match(room, "[A-Za-z0-9_-]{1,20}") {
+			set %response.Status = "400 Bad Request"
+			return {"error": "invalid input"}.%ToJSON()
+		}
+		set hosp = $order(^CT("HOSP", 0, "Code", $$ALPHAUP^SSUTIL4(hospCodeIn), ""))
+		if hosp = "" {
+			set %response.Status = "400 Bad Request"
+			return {"error": "unknown hospital"}.%ToJSON()
+		}
+		return ..Room(hosp, room).%ToJSON()
+	} catch ex {
+		// Details go to the IRIS application error log, never to the caller.
+		do ex.Log()
+		set %response.Status = "500 Internal Server Error"
+		return {"error": "unavailable"}.%ToJSON()
+	}
+</script>
+
+<script language="cache" method="Room" arguments="hosp:%String,room:%String" returntype="%DynamicObject">
+	set hospRec = $get(^CT("HOSP", hosp))
+	set hospCode = $piece(hospRec, "^", 1)
+	set out = {"hospitalName": ($piece(hospRec, "^", 2)), "doctor": null, "appointments": [], "roomDoctors": []}
+
+	// Refreshes today's room schedule (^zOPDRoomSch), exactly as the old page did.
+	do getDocDataRoomNo^UMHSOPDConsultationSchedule(hosp, room)
+
+	set session = ..TodaysSession(hospCode, room)
+	if session '= "" {
+		set doctorCode = $piece(session, "^", 1)
+		set doctor = ..Doctor(hospCode, doctorCode, $piece(session, "^", 2))
+		if $isobject(doctor) {
+			set out.doctor = doctor
+			set out.appointments = ..Appointments(hosp, doctorCode)
+		}
+	}
+
+	// No doctor session in this room today: list the doctors who use this room.
+	if '$isobject(out.doctor) set out.roomDoctors = ..RoomDoctors(hosp, hospCode, room)
+	quit out
+</script>
+
+<script language="cache" method="TodaysSession" arguments="hospCode:%String,room:%String" returntype="%String">
+	// Returns "doctorCode^locationCode" for the session running now or next in this room.
+	// If every session today has ended, returns the last one, so the TV can say "Today's OPD is over".
+	set today = +$horolog, now = $piece($horolog, ",", 2)
+	set found = "", lastEnded = "", endTime = ""
+	for {
+		set endTime = $order(^zOPDRoomSch(today, room, hospCode, endTime))
+		quit:endTime=""
+		set loc = ""
+		for {
+			set loc = $order(^zOPDRoomSch(today, room, hospCode, endTime, loc))
+			quit:loc=""
+			set doc = $order(^zOPDRoomSch(today, room, hospCode, endTime, loc, ""))
+			continue:doc=""
+			if endTime > now {
+				set found = doc_"^"_loc
+				quit
+			}
+			set lastEnded = doc_"^"_loc
+		}
+		quit:found'=""
+	}
+	quit $select(found '= "": found, 1: lastEnded)
+</script>
+
+<script language="cache" method="Doctor" arguments="hospCode:%String,doctorCode:%String,locCode:%String" returntype="%DynamicObject">
+	set docId = $order(^CTPCP(0, "Code", $$ALPHAUP^SSUTIL4(doctorCode), ""))
+	// Doctor missing from the care-provider master: the TV shows the room list instead (old page crashed here).
+	quit:docId="" ""
+	set name = $piece($get(^CTPCP(docId, 1)), "^", 2)
+	quit:name="" ""
+
+	if doctorCode = "MHYDC137" set locCode = "MHYDOPT"  // carried over from the old page
+	set locId = $select(locCode '= "": $order(^CTLOC(0, "Code", locCode, "")), 1: "")
+	set dept = $select(locId '= "": $piece($get(^CTLOC(locId)), "^", 2), 1: "")
+	set qual = $piece($get(^CTPCP(docId, 3)), "^", 11)
+	set fixed = ..ApplyOverrides(name, doctorCode, dept, qual)
+	set dept = $piece(fixed, "^", 1), qual = $piece(fixed, "^", 2, *)
+
+	set doctor = {"code": (doctorCode), "name": (name), "department": (..CleanDepartment(dept, hospCode)), "qualification": (qual)}
+	set doctor.schedule = ..Week(hospCode, locCode, doctorCode)
+	quit doctor
+</script>
+
+<script language="cache" method="Week" arguments="hospCode:%String,locCode:%String,doctorCode:%String" returntype="%DynamicArray" procedureblock="0">
+	// SchNew fills zWSch(dayOrder, DeptCode, DocCode, dayName) = "slot#slot" as public variables,
+	// so this method is not a procedure block. Slots are sent as-is; the TV server reads the times.
+	new zWSch, DeptCode, DocCode
+	set (DeptCode, DocCode) = ""
+	set week = []
+	do SchNew^UMHSOPDConsultationSchedule(hospCode_"^"_locCode_"^"_doctorCode)
+	quit:(DeptCode="")||(DocCode="") week
+
+	set dayOrder = ""
+	for {
+		set dayOrder = $order(zWSch(dayOrder))
+		quit:dayOrder=""
+		set day = ""
+		for {
+			set day = $order(zWSch(dayOrder, DeptCode, DocCode, day))
+			quit:day=""
+			set raw = $get(zWSch(dayOrder, DeptCode, DocCode, day)), slots = []
+			for i = 1:1:$length(raw, "#") {
+				set slot = $zstrip($piece(raw, "#", i), "<>W")
+				do:slot'="" slots.%Push(slot)
+			}
+			do week.%Push({"day": (day), "slots": (slots)})
+		}
+	}
+	quit week
+</script>
+
+<script language="cache" method="Appointments" arguments="hosp:%String,doctorCode:%String" returntype="%DynamicArray">
+	// Today's booked appointments for this doctor in this hospital, within 3 hours of now.
+	// Rules (inside / next / waiting, max 6) are applied by the TV server.
+	set list = [], today = +$horolog, now = $piece($horolog, ",", 2), window = 3 * 3600
+	set wantedDoctor = $$ALPHAUP^SSUTIL4(doctorCode)
+	set resId = ""
+	for {
+		set resId = $order(^RBAS("APPT_Date", resId))
+		quit:resId=""
+		set res = $get(^RB("RES", resId))
+		set docId = $piece(res, "^", 2), locId = $piece(res, "^", 1)
+		continue:(docId="")||(locId="")
+		continue:$$ALPHAUP^SSUTIL4($piece($get(^CTPCP(docId, 1)), "^", 1))'=wantedDoctor
+		continue:$piece($get(^CTLOC(locId)), "^", 22)'=hosp
+
+		set apptTime = ""
+		for {
+			set apptTime = $order(^RBAS("APPT_Date", resId, today, apptTime))
+			quit:apptTime=""
+			set sched = ""
+			for {
+				set sched = $order(^RBAS("APPT_Date", resId, today, apptTime, sched))
+				quit:sched=""
+				set child = ""
+				for {
+					set child = $order(^RBAS("APPT_Date", resId, today, apptTime, sched, child))
+					quit:child=""
+					set appt = $get(^RBAS(+resId, +sched, "APPT", child))
+					continue:$piece(appt, "^", 3)'="A"     // status A only
+					continue:$piece(appt, "^", 80)'=""     // consultation ended (checked out)
+					set papmi = $piece(appt, "^", 2)
+					continue:papmi=""
+					set regNo = $piece($get(^PAPER(papmi, "PAT", 1)), "^", 1)
+					continue:regNo=""
+					set time = $piece(appt, "^", 6)
+					continue:time=""
+					continue:(time>(now+window))||(time<(now-window))
+					// Consultation started = patient is inside.
+					set started = (+$piece(appt, "^", 27) > 0)
+					do list.%Push({"hospitalNo": (regNo), "time": ($ztime(time, 2)), "started": (started)})
+				}
+			}
+		}
+	}
+	quit list
+</script>
+
+<script language="cache" method="RoomDoctors" arguments="hosp:%String,hospCode:%String,room:%String" returntype="%DynamicArray">
+	set list = [], wantedRoom = $zconvert(room, "U")
+	set id = 0
+	for {
+		set id = $order(^UMHSWHTDocMaster(id))
+		quit:id=""
+		set rec = $get(^UMHSWHTDocMaster(id))
+		continue:$zconvert($piece(rec, "^", 4), "U")'=wantedRoom
+		set code = $piece(rec, "^", 1), name = $piece(rec, "^", 2), dept = $piece(rec, "^", 5)
+		continue:(code="")||(name="")||(dept="")
+		set locId = $order(^CTLOC(0, "Desc", $$ALPHAUP^SSUTIL4(dept), ""))
+		continue:locId=""
+		continue:$$GetHospIDByCTLocId^UMHSCommon(locId)'=hosp
+
+		set docId = $order(^CTPCP(0, "Code", $$ALPHAUP^SSUTIL4(code), ""))
+		set qual = $select(docId '= "": $piece($get(^CTPCP(docId, 3)), "^", 11), 1: "")
+		set fixed = ..ApplyOverrides(name, code, dept, qual)
+		set dept = $piece(fixed, "^", 1), qual = $piece(fixed, "^", 2, *)
+		do list.%Push({"code": (code), "name": (name), "department": (..CleanDepartment(dept, hospCode)), "qualification": (qual)})
+	}
+	quit list
+</script>
+
+<script language="cache" method="ApplyOverrides" arguments="name:%String,code:%String,dept:%String,qual:%String" returntype="%String">
+	// Fixed corrections carried over from the old page. Returns "department^qualification".
+	if name [ "DR SACHIN SUBBARAYA" set dept = "GENERAL SURGERY MSB"
+	if code = "MMHDC077" set qual = "MBBS | M.CH (NIMHANS) (Brain & Spine Surgeon)"
+	quit dept_"^"_qual
+</script>
+
+<script language="cache" method="CleanDepartment" arguments="dept:%String,hospCode:%String" returntype="%String">
+	// Location names end in the hospital code ("ORTHOPAEDICS MHW"); the TV already shows the hospital.
+	set suffix = " "_$zconvert(hospCode, "U")
+	if (hospCode '= "") && ($zconvert($extract(dept, *-$length(suffix)+1, *), "U") = suffix) {
+		set dept = $extract(dept, 1, *-$length(suffix))
+	}
+	quit $zstrip(dept, "<>W")
+</script>
+<script language="cache" runat="server">
+	write %DoctorTvJson
+</script>]]></CSP>
+</Export>
